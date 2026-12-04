@@ -31,8 +31,9 @@
 //!     assert database is not None
 //! ```
 //!
-//! We provide two entry points to this model:
+//! We provide three entry points to this model:
 //!
+//! - [`fixture_parameter_type`] returns the type of the value pytest injects into a parameter.
 //! - [`fixture_bindings_for_parameter`]: Given a parameter definition, it classifies the parameter as
 //!   a possible request, inspects fixture search scopes in pytest precedence order, and returns every
 //!   equally viable declaration in the first matching scope. Language server and type-inference
@@ -42,6 +43,7 @@
 //!   available by that definition, including those reached through imports. Each exposure records the
 //!   fixture's public name, canonical declaration, and local and source bindings.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use itertools::Either;
@@ -61,21 +63,265 @@ use ty_python_core::ast_node_ref::AstNodeRef;
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
 use ty_python_core::{
-    Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
+    EvaluationMode, Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
 };
 
 use super::collection::{PytestTestKind, pytest_test_for_binding};
 use super::is_available_definition;
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
-use crate::types::function::{FunctionType, KnownFunction};
+use crate::types::call::CallArguments;
+use crate::types::function::{FunctionBodyKind, FunctionType, KnownFunction};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
-use crate::types::signatures::{Parameter as SignatureParameter, Parameters};
+use crate::types::signatures::{
+    CallableSignature, Parameter as SignatureParameter, Parameters, Signature,
+};
+use crate::types::typevar::TypeVarSet;
 use crate::types::{
-    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, definition_expression_type,
-    extract_fixed_length_iterable_element_types, may_exist_at_runtime,
+    ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, Type, UnionType,
+    definition_expression_type, extract_fixed_length_iterable_element_types, may_exist_at_runtime,
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
+
+/// Returns the type pytest injects into `parameter`, or `None` if no fixture matches.
+pub(crate) fn fixture_parameter_type<'db>(
+    db: &'db dyn Db,
+    parameter: Definition<'db>,
+) -> Option<Type<'db>> {
+    let bindings = fixture_bindings_for_parameter(db, parameter);
+    if bindings.is_empty() {
+        return None;
+    }
+
+    Some(UnionType::from_elements(
+        db,
+        &ProgramEnvironment::from_definition(parameter),
+        bindings
+            .iter()
+            .map(|binding| fixture_value_type(db, binding.declaration)),
+    ))
+}
+
+/// Infers the type pytest injects from the callable passed to `@pytest.fixture`.
+///
+/// We infer a single type for each fixture declaration. We don't specialize it
+/// for individual tests, even when parametrization or fixture overrides affect
+/// the values supplied to the fixture.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=|_, id, _, _| Type::divergent(id),
+    cycle_fn=|db, cycle, previous: &Type<'db>, ty: Type<'db>, declaration: FixtureDeclaration<'db>| {
+        let env = ProgramEnvironment::from_definition(declaration.definition(db));
+        ty.cycle_normalized(db, &env, *previous, cycle)
+    },
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn fixture_value_type<'db>(db: &'db dyn Db, declaration: FixtureDeclaration<'db>) -> Type<'db> {
+    let fixture = declaration.definition(db);
+    let env = ProgramEnvironment::from_definition(fixture);
+    let Some(callable) = fixture_callable(db, &env, declaration) else {
+        return Type::unknown();
+    };
+
+    let callable = callable.resolve_type_alias(db);
+    let signatures = fixture_signature(db, &env, callable);
+    let Some([signature]) = signatures.as_ref().map(|s| s.overloads.as_slice()) else {
+        return Type::unknown();
+    };
+
+    let Some(source) = FixtureValueSource::from_callable(db, &env, callable, signature) else {
+        return Type::unknown();
+    };
+
+    let value = source.value_type(db, &env, signature.return_ty);
+
+    // We fall back to `Unknown` when a fixture's value type contains free type variables.
+    // We may implement fixture specialization in the future, but a survey of the projects
+    // in our ecosystem test suite at time of writing suggests that it would not have much
+    // effect in practice.
+    if value.free_typevars(db, &env).0 != TypeVarSet::None {
+        return Type::unknown();
+    }
+
+    value
+}
+
+/// Returns the type of the callable passed to `@pytest.fixture` after applying the decorators below it.
+///
+/// For example, `@contextmanager` below `@pytest.fixture` turns a generator function into a function
+/// that returns a context manager. Pytest injects that context manager into the test.
+fn fixture_callable<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    declaration: FixtureDeclaration<'db>,
+) -> Option<Type<'db>> {
+    let fixture = declaration.definition(db);
+    let inference = infer_definition_types(db, fixture);
+    let function = inference.function_type(fixture)?;
+    let mut callable = Type::FunctionLiteral(function);
+
+    let inner_decorators = declaration.inner_decorators(db);
+    if inner_decorators == 0 {
+        return Some(callable);
+    }
+
+    let module = parsed_module(db, fixture.python_file(db)).load(db);
+    let node = function.node(db, fixture.file(db), &module);
+
+    for decorator in node.decorator_list.iter().rev().take(inner_decorators) {
+        let decorator_ty = inference.expression_type(&decorator.expression);
+        let bindings = decorator_ty
+            .try_call(db, env, &CallArguments::positional([callable]))
+            .ok()?;
+        callable = bindings.return_type(db, env);
+    }
+
+    Some(callable)
+}
+
+fn fixture_signature<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    fixture_ty: Type<'db>,
+) -> Option<Cow<'db, CallableSignature<'db>>> {
+    if let Type::FunctionLiteral(function) = fixture_ty {
+        return Some(function.signature_with_inferred_return_type(db));
+    }
+
+    let single = fixture_ty.try_upcast_to_callable(db, env)?.exactly_one()?;
+
+    Some(Cow::Borrowed(single.signatures(db)))
+}
+
+/// How pytest or an async plugin obtains a fixture value from the registered callable.
+///
+/// Pytest inspects the fixture function to determine whether to use its return
+/// value or its first yielded value. For async fixtures, we assume that a plugin
+/// such as `pytest-asyncio` or `AnyIO` handles the fixture. We don't check whether
+/// such a plugin is installed or configured to handle it.
+enum FixtureValueSource {
+    /// Pytest passes the return value directly, as in `def number(): return 1`.
+    CallResult,
+    /// An async plugin awaits the call once, as in `async def number(): return 1`.
+    AwaitedCallResult,
+    /// Pytest or an async plugin takes the first yielded value, as in `def number(): yield 1`.
+    FirstYield(EvaluationMode),
+}
+
+impl FixtureValueSource {
+    fn from_callable<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        callable: Type<'db>,
+        signature: &Signature<'db>,
+    ) -> Option<Self> {
+        let callable = match callable {
+            Type::BoundMethod(method) => method.func(db),
+            _ => callable,
+        };
+
+        // When `@pytest.fixture` receives a callable instance, pytest can't tell
+        // from inspecting the instance itself whether `__call__` is async or a
+        // generator function, so it injects the call result unchanged.
+        if let Type::NominalInstance(_) = callable {
+            return Some(Self::CallResult);
+        }
+
+        match fixture_function(db, callable, signature) {
+            Some(function) => Self::from_function(db, function),
+            None => Self::from_return_type_alone(db, env, signature.return_ty),
+        }
+    }
+
+    fn from_function<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Option<Self> {
+        let literal = function.literal(db);
+        let definition = literal.last_definition;
+
+        // Only generator functions ask pytest to advance the iterator. A regular function
+        // returning an iterator provides the iterator itself.
+        if definition.is_generator(db) {
+            let mode = EvaluationMode::from_is_async(definition.is_async(db));
+
+            return Some(Self::FirstYield(mode));
+        }
+
+        // A fixture that only raises `NotImplementedError` may stand in for an override.
+        // If the base fixture declares `Iterator[T]`, the override could yield `T` or return
+        // the iterator itself. We can't tell which value pytest will inject.
+        if literal.body_kind(db) == FunctionBodyKind::AlwaysRaisesNotImplementedError {
+            return None;
+        }
+
+        if definition.is_async(db) {
+            Some(Self::AwaitedCallResult)
+        } else {
+            Some(Self::CallResult)
+        }
+    }
+
+    fn from_return_type_alone<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        return_ty: Type<'db>,
+    ) -> Option<Self> {
+        let return_ty = return_ty.resolve_type_alias(db);
+        if return_ty.is_dynamic() || return_ty.is_object() {
+            return Some(Self::CallResult);
+        }
+
+        // A regular function can return the same object as a coroutine or generator
+        // function. The return type alone can't tell us whether pytest or a plugin
+        // will pass that object to the test, await it, or take its first yielded value.
+        let ambiguous = [
+            KnownClass::CoroutineType,
+            KnownClass::GeneratorType,
+            KnownClass::AsyncGeneratorType,
+        ]
+        .into_iter()
+        .any(|class| {
+            class
+                .to_instance_unknown(db, env)
+                .is_assignable_to(db, env, return_ty)
+        });
+
+        (!ambiguous).then_some(Self::CallResult)
+    }
+
+    fn value_type<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        call_result: Type<'db>,
+    ) -> Type<'db> {
+        match self {
+            Self::CallResult => call_result,
+            Self::AwaitedCallResult => call_result
+                .try_await(db, env)
+                .unwrap_or_else(|_| Type::unknown()),
+            Self::FirstYield(mode) => call_result
+                .try_iterate_with_mode(db, env, mode)
+                .map(|elements| elements.homogeneous_element_type(db, env))
+                .unwrap_or_else(|_| Type::unknown()),
+        }
+    }
+}
+
+fn fixture_function<'db>(
+    db: &'db dyn Db,
+    callable: Type<'db>,
+    signature: &Signature<'db>,
+) -> Option<FunctionType<'db>> {
+    match callable {
+        Type::FunctionLiteral(function) => Some(function),
+        // Return type inference generalizes a nested wrapper to a callable, but its
+        // signature can still identify the wrapper's definition.
+        Type::Callable(wrapper) if wrapper.is_function_like(db) => {
+            let definition = signature.definition()?;
+            infer_definition_types(db, definition).function_type(definition)
+        }
+        _ => None,
+    }
+}
 
 /// Resolves pytest fixtures requested by `parameter`.
 ///
@@ -99,9 +345,10 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// conftest hierarchy, plugins registered through `pytest_plugins`, and installed
 /// core pytest plugins. Fixtures from other plugins are not yet supported.
 ///
-/// The resolution implemented here matches what pytest will actually resolve at
-/// runtime for context A, but not necessarily for context B. To see why,
-/// consider this example:
+/// We resolve fixtures relative to the function that declares the parameter.
+/// Pytest resolves them relative to the test being executed. These two lookup
+/// contexts usually coincide for test functions, but can differ for inherited
+/// test methods and for fixtures requested by other fixtures. For example:
 ///
 /// ```py
 /// import pytest
@@ -914,6 +1161,9 @@ impl<'db, 'ast> FixtureRequestContext<'db, 'ast> {
 
     /// Returns whether static parametrization on the function or an enclosing class prevents this
     /// fixture request.
+    ///
+    /// For now, we only recognize parametrization expressed as a decorator
+    /// call, excluding `pytestmark` and `pytest_generate_tests`.
     fn directly_parametrized(&self, db: &'db dyn Db, parameter_name: &str) -> bool {
         if !self.function.decorator_list.is_empty() {
             let decorators = function_known_decorators(db, self.function_definition);
@@ -1042,6 +1292,11 @@ fn mock_patch_count<'db>(
 }
 
 /// A decorated fixture function.
+///
+/// We use this type as the key for [`fixture_value_type`] so that Salsa
+/// reserves space for the result only on fixture declarations. Using
+/// [`Definition`] would increase memory usage even in projects that
+/// don't use pytest.
 #[salsa::tracked(debug, heap_size=ruff_memory_usage::heap_size)]
 pub(super) struct FixtureDeclaration<'db> {
     /// The definition of the fixture function.
@@ -1051,9 +1306,13 @@ pub(super) struct FixtureDeclaration<'db> {
     #[tracked]
     #[returns(ref)]
     name: FixtureName,
+    /// Number of decorators applied before the fixture decorator.
+    #[tracked]
+    #[returns(copy)]
+    inner_decorators: usize,
 }
 
-// The Salsa heap is tracked separately.
+// Salsa accounts for the memory occupied by the declaration's fields separately.
 impl get_size2::GetSize for FixtureDeclaration<'_> {}
 
 /// A fixture made available through one Python binding.
@@ -1411,11 +1670,12 @@ pub(super) fn fixture_declaration<'db>(
 
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function_ref.node(&module);
-    let first_decorator = &function.decorator_list.first()?.expression;
+    let (first, rest) = function.decorator_list.split_first()?;
     let inference = function_known_decorators(db, definition);
-    let expression = if definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+    let (fixture_decorator, inner) = if definition.scope(db).node(db).scope_kind()
+        == ScopeKind::Class
         && matches!(
-            inference.expression_type(first_decorator),
+            inference.expression_type(&first.expression),
             Some(Type::ClassLiteral(class)) if class.is_known(db, KnownClass::Staticmethod)
         ) {
         // Pytest discovers fixtures on plugin classes through class attribute access. For
@@ -1430,12 +1690,11 @@ pub(super) fn fixture_declaration<'db>(
         //
         // Accessing `LegacyTmpdirPlugin.tmpdir` invokes the `@staticmethod` descriptor and exposes
         // the fixture wrapper beneath it. Inspect the inner decorator to match that lookup.
-        let fixture_decorator = function.decorator_list.get(1)?;
-        &fixture_decorator.expression
+        rest.split_first()?
     } else {
-        first_decorator
+        (first, rest)
     };
-    let (callee, arguments) = match expression {
+    let (callee, arguments) = match &fixture_decorator.expression {
         ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
         expression => (expression, None),
     };
@@ -1454,7 +1713,7 @@ pub(super) fn fixture_declaration<'db>(
             inference.expression_type(expression)
         })
     });
-    Some(FixtureDeclaration::new(db, definition, name))
+    Some(FixtureDeclaration::new(db, definition, name, inner.len()))
 }
 
 /// Returns fixture exposures contributed by a symbol definition.
@@ -1975,6 +2234,7 @@ mod tests {
     };
     use crate::Db as _;
     use crate::db::tests::{TestDb, TestDbBuilder};
+    use crate::types::{ProgramEnvironment, binding_type};
 
     #[test]
     fn resolves_same_file_fixture_declarations_and_dependencies() {
@@ -3481,6 +3741,38 @@ def consumer(resource): ...
     }
 
     #[test]
+    fn editing_fixture_decorators_updates_the_inferred_parameter_type() {
+        let mut test = PytestTestCase::new("/src/test_example.py", "def test_use(resource): ...");
+
+        for (name, decorator, expected) in [
+            ("resource", "", "str"),
+            ("resource", "@wrap", "bytes"),
+            ("other", "@wrap", "Unknown"),
+        ] {
+            test.write_file(
+                "/src/conftest.py",
+                &format!(
+                    r#"
+                    from typing import Callable
+                    import pytest
+
+                    def wrap(fn: Callable[[], str]) -> Callable[[], bytes]: ...
+
+                    @pytest.fixture(name="{name}")
+                    {decorator}
+                    def provide() -> str: ...
+                    "#
+                ),
+            );
+            assert_eq!(
+                test.function("test_use").parameter_type("resource"),
+                expected,
+                "fixture name {name:?}, decorator {decorator:?}",
+            );
+        }
+    }
+
+    #[test]
     fn creating_conftest_updates_fixture_resolution() {
         let mut test = PytestTestCase::new(
             "/src/project/test_example.py",
@@ -4453,7 +4745,7 @@ resource = None
             }
         }
 
-        fn write_file(&mut self, path: &'static str, source: &'static str) {
+        fn write_file(&mut self, path: &'static str, source: &str) {
             self.db
                 .write_file(path, dedent(source))
                 .expect("valid pytest test file update");
@@ -4555,6 +4847,13 @@ resource = None
                 .display(&[diagnostic])
                 .to_string()
                 .replace('\\', "/")
+        }
+
+        fn parameter_type(&self, name: &str) -> String {
+            let db = &self.test.db;
+            let parameter = self.parameter_definition(name);
+            let env = ProgramEnvironment::from_definition(parameter);
+            binding_type(db, parameter).display(db, &env).to_string()
         }
 
         fn parameter_definition<'db>(&'db self, parameter_name: &str) -> Definition<'db> {
