@@ -21,117 +21,6 @@ use crate::other::parameters::{
 };
 use crate::pattern::pattern_match_sequence::SequenceType;
 
-/// The source and trivia used to place comments, including any tokens shared
-/// by consecutive comments between the same nodes.
-pub(super) struct CommentPlacementContext<'s> {
-    source: &'s str,
-    trivia: &'s TriviaRanges,
-    range: TextRange,
-    surrounding: SurroundingTokens,
-}
-
-/// The state of the token search between the current pair of nodes.
-enum SurroundingTokens {
-    Unscanned,
-    Unsupported,
-    Scanned {
-        // Even the five tokens between `a` and `b` in `f(a, /, *, b)` fit inline.
-        tokens: SmallVec<[SimpleToken; 5]>,
-        last_empty_line: Option<TextSize>,
-    },
-}
-
-impl SurroundingTokens {
-    fn scan(source: &str, range: TextRange) -> Self {
-        let mut tokens = SmallVec::new();
-        let mut last_empty_line = None;
-        let mut newline = false;
-        for token in SimpleTokenizer::new(source, range) {
-            match token.kind {
-                SimpleTokenKind::Whitespace => {}
-                SimpleTokenKind::Newline => {
-                    if newline {
-                        last_empty_line = Some(token.start());
-                    }
-                    newline = true;
-                }
-                SimpleTokenKind::Comment => newline = false,
-                // The simple tokenizer stops at unknown tokens, and a line
-                // continuation ends the search for empty lines.
-                SimpleTokenKind::Other | SimpleTokenKind::Bogus | SimpleTokenKind::Continuation => {
-                    return Self::Unsupported;
-                }
-                _ => tokens.push(token),
-            }
-        }
-        Self::Scanned {
-            tokens,
-            last_empty_line,
-        }
-    }
-}
-
-impl<'s> CommentPlacementContext<'s> {
-    pub(super) fn new(source: &'s str, trivia: &'s TriviaRanges) -> Self {
-        Self {
-            source,
-            trivia,
-            range: TextRange::default(),
-            surrounding: SurroundingTokens::Unscanned,
-        }
-    }
-
-    /// Updates the source range for this comment. At either end of a node's
-    /// children, the enclosing node supplies the missing boundary.
-    fn advance(&mut self, comment: &DecoratedComment) {
-        let enclosing = comment.enclosing_node();
-        let start = comment
-            .preceding_node()
-            .map_or(enclosing.start(), |node| node.end());
-        let end = comment
-            .following_node()
-            .map_or(enclosing.end().max(comment.end()), |node| node.start());
-        let range = TextRange::new(start, end);
-        if self.range != range {
-            // For a single comment, let each rule stop at the first token it needs.
-            self.range = range;
-            self.surrounding = SurroundingTokens::Unscanned;
-        } else if matches!(self.surrounding, SurroundingTokens::Unscanned)
-            && !enclosing.is_expr_f_string()
-        {
-            // The second comment shares the first one's neighbors. Tokenize the whole
-            // range once so a long block of comments takes linear time to scan.
-            self.surrounding = SurroundingTokens::scan(self.source, range);
-        }
-    }
-
-    /// Yields the non-trivia tokens in a subrange bounded by nodes or comments.
-    fn tokens_in(&self, range: TextRange) -> impl Iterator<Item = SimpleToken> + '_ {
-        if let SurroundingTokens::Scanned { tokens, .. } = &self.surrounding {
-            let start = tokens.partition_point(|token| token.end() <= range.start());
-            let end = tokens.partition_point(|token| token.start() < range.end());
-            Either::Left(tokens[start..end].iter().cloned())
-        } else {
-            Either::Right(SimpleTokenizer::new(self.source, range).skip_trivia())
-        }
-    }
-
-    fn has_empty_line_after(&self, comment: &DecoratedComment) -> bool {
-        // With only trivia between statements, the last empty line determines
-        // which comments are adjacent to the following statement.
-        if let SurroundingTokens::Scanned {
-            tokens,
-            last_empty_line,
-        } = &self.surrounding
-            && tokens.is_empty()
-        {
-            last_empty_line.is_some_and(|line| line >= comment.end())
-        } else {
-            max_empty_lines(&self.source[TextRange::new(comment.end(), self.range.end())]) > 0
-        }
-    }
-}
-
 /// Manually attach comments to nodes that the default placement gets wrong.
 pub(super) fn place_comment<'a>(
     comment: DecoratedComment<'a>,
@@ -2442,6 +2331,117 @@ fn handle_trailing_implicit_concatenated_string_comment<'a>(
 fn are_parameters_parenthesized(parameters: &Parameters, contents: &str) -> bool {
     // A lambda never has parentheses around its parameters, but a function definition always does.
     contents[parameters.range()].starts_with('(')
+}
+
+/// The source and trivia used to place comments, including any tokens shared
+/// by consecutive comments between the same nodes.
+pub(super) struct CommentPlacementContext<'s> {
+    source: &'s str,
+    trivia: &'s TriviaRanges,
+    range: TextRange,
+    surrounding: SurroundingTokens,
+}
+
+impl<'s> CommentPlacementContext<'s> {
+    pub(super) fn new(source: &'s str, trivia: &'s TriviaRanges) -> Self {
+        Self {
+            source,
+            trivia,
+            range: TextRange::default(),
+            surrounding: SurroundingTokens::Unscanned,
+        }
+    }
+
+    /// Updates the source range for this comment. At either end of a node's
+    /// children, the enclosing node supplies the missing boundary.
+    fn advance(&mut self, comment: &DecoratedComment) {
+        let enclosing = comment.enclosing_node();
+        let start = comment
+            .preceding_node()
+            .map_or(enclosing.start(), |node| node.end());
+        let end = comment
+            .following_node()
+            .map_or(enclosing.end().max(comment.end()), |node| node.start());
+        let range = TextRange::new(start, end);
+        if self.range != range {
+            // For a single comment, let each rule stop at the first token it needs.
+            self.range = range;
+            self.surrounding = SurroundingTokens::Unscanned;
+        } else if matches!(self.surrounding, SurroundingTokens::Unscanned)
+            && !enclosing.is_expr_f_string()
+        {
+            // The second comment shares the first one's neighbors. Tokenize the whole
+            // range once so a long block of comments takes linear time to scan.
+            self.surrounding = SurroundingTokens::scan(self.source, range);
+        }
+    }
+
+    /// Yields the non-trivia tokens in a subrange bounded by nodes or comments.
+    fn tokens_in(&self, range: TextRange) -> impl Iterator<Item = SimpleToken> + '_ {
+        if let SurroundingTokens::Scanned { tokens, .. } = &self.surrounding {
+            let start = tokens.partition_point(|token| token.end() <= range.start());
+            let end = tokens.partition_point(|token| token.start() < range.end());
+            Either::Left(tokens[start..end].iter().cloned())
+        } else {
+            Either::Right(SimpleTokenizer::new(self.source, range).skip_trivia())
+        }
+    }
+
+    fn has_empty_line_after(&self, comment: &DecoratedComment) -> bool {
+        // With only trivia between statements, the last empty line determines
+        // which comments are adjacent to the following statement.
+        if let SurroundingTokens::Scanned {
+            tokens,
+            last_empty_line,
+        } = &self.surrounding
+            && tokens.is_empty()
+        {
+            last_empty_line.is_some_and(|line| line >= comment.end())
+        } else {
+            max_empty_lines(&self.source[TextRange::new(comment.end(), self.range.end())]) > 0
+        }
+    }
+}
+
+/// The state of the token search between the current pair of nodes.
+enum SurroundingTokens {
+    Unscanned,
+    Unsupported,
+    Scanned {
+        // Even the five tokens between `a` and `b` in `f(a, /, *, b)` fit inline.
+        tokens: SmallVec<[SimpleToken; 5]>,
+        last_empty_line: Option<TextSize>,
+    },
+}
+
+impl SurroundingTokens {
+    fn scan(source: &str, range: TextRange) -> Self {
+        let mut tokens = SmallVec::new();
+        let mut last_empty_line = None;
+        let mut newline = false;
+        for token in SimpleTokenizer::new(source, range) {
+            match token.kind {
+                SimpleTokenKind::Whitespace => {}
+                SimpleTokenKind::Newline => {
+                    if newline {
+                        last_empty_line = Some(token.start());
+                    }
+                    newline = true;
+                }
+                SimpleTokenKind::Comment => newline = false,
+                // The simple tokenizer stops at unknown tokens, and a line
+                // continuation ends the search for empty lines.
+                SimpleTokenKind::Other | SimpleTokenKind::Bogus | SimpleTokenKind::Continuation => {
+                    return Self::Unsupported;
+                }
+                _ => tokens.push(token),
+            }
+        }
+        Self::Scanned {
+            tokens,
+            last_empty_line,
+        }
+    }
 }
 
 /// Counts the number of empty lines in `contents`.
