@@ -1,4 +1,5 @@
 use ast::helpers::comment_indentation_after;
+use itertools::Either;
 use ruff_python_ast::whitespace::indentation;
 use ruff_python_ast::{
     self as ast, AnyNodeRef, Comprehension, Expr, ModModule, Parameter, Parameters, StringLike,
@@ -9,6 +10,7 @@ use ruff_python_trivia::{
 };
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::debug_assert_matches;
 
@@ -19,16 +21,127 @@ use crate::other::parameters::{
 };
 use crate::pattern::pattern_match_sequence::SequenceType;
 
+/// The source and trivia used to place comments, including any tokens shared
+/// by consecutive comments between the same nodes.
+pub(super) struct CommentPlacementContext<'s> {
+    source: &'s str,
+    trivia: &'s TriviaRanges,
+    range: TextRange,
+    surrounding: SurroundingTokens,
+}
+
+/// The state of the token search between the current pair of nodes.
+enum SurroundingTokens {
+    Unscanned,
+    Unsupported,
+    Scanned {
+        // Even the five tokens between `a` and `b` in `f(a, /, *, b)` fit inline.
+        tokens: SmallVec<[SimpleToken; 5]>,
+        last_empty_line: Option<TextSize>,
+    },
+}
+
+impl SurroundingTokens {
+    fn scan(source: &str, range: TextRange) -> Self {
+        let mut tokens = SmallVec::new();
+        let mut last_empty_line = None;
+        let mut newline = false;
+        for token in SimpleTokenizer::new(source, range) {
+            match token.kind {
+                SimpleTokenKind::Whitespace => {}
+                SimpleTokenKind::Newline => {
+                    if newline {
+                        last_empty_line = Some(token.start());
+                    }
+                    newline = true;
+                }
+                SimpleTokenKind::Comment => newline = false,
+                // The simple tokenizer stops at unknown tokens, and a line
+                // continuation ends the search for empty lines.
+                SimpleTokenKind::Other | SimpleTokenKind::Bogus | SimpleTokenKind::Continuation => {
+                    return Self::Unsupported;
+                }
+                _ => tokens.push(token),
+            }
+        }
+        Self::Scanned {
+            tokens,
+            last_empty_line,
+        }
+    }
+}
+
+impl<'s> CommentPlacementContext<'s> {
+    pub(super) fn new(source: &'s str, trivia: &'s TriviaRanges) -> Self {
+        Self {
+            source,
+            trivia,
+            range: TextRange::default(),
+            surrounding: SurroundingTokens::Unscanned,
+        }
+    }
+
+    /// Updates the source range for this comment. At either end of a node's
+    /// children, the enclosing node supplies the missing boundary.
+    fn advance(&mut self, comment: &DecoratedComment) {
+        let enclosing = comment.enclosing_node();
+        let start = comment
+            .preceding_node()
+            .map_or(enclosing.start(), |node| node.end());
+        let end = comment
+            .following_node()
+            .map_or(enclosing.end().max(comment.end()), |node| node.start());
+        let range = TextRange::new(start, end);
+        if self.range != range {
+            // For a single comment, let each rule stop at the first token it needs.
+            self.range = range;
+            self.surrounding = SurroundingTokens::Unscanned;
+        } else if matches!(self.surrounding, SurroundingTokens::Unscanned)
+            && !enclosing.is_expr_f_string()
+        {
+            // The second comment shares the first one's neighbors. Tokenize the whole
+            // range once so a long block of comments takes linear time to scan.
+            self.surrounding = SurroundingTokens::scan(self.source, range);
+        }
+    }
+
+    /// Yields the non-trivia tokens in a subrange bounded by nodes or comments.
+    fn tokens_in(&self, range: TextRange) -> impl Iterator<Item = SimpleToken> + '_ {
+        if let SurroundingTokens::Scanned { tokens, .. } = &self.surrounding {
+            let start = tokens.partition_point(|token| token.end() <= range.start());
+            let end = tokens.partition_point(|token| token.start() < range.end());
+            Either::Left(tokens[start..end].iter().cloned())
+        } else {
+            Either::Right(SimpleTokenizer::new(self.source, range).skip_trivia())
+        }
+    }
+
+    fn has_empty_line_after(&self, comment: &DecoratedComment) -> bool {
+        // With only trivia between statements, the last empty line determines
+        // which comments are adjacent to the following statement.
+        if let SurroundingTokens::Scanned {
+            tokens,
+            last_empty_line,
+        } = &self.surrounding
+            && tokens.is_empty()
+        {
+            last_empty_line.is_some_and(|line| line >= comment.end())
+        } else {
+            max_empty_lines(&self.source[TextRange::new(comment.end(), self.range.end())]) > 0
+        }
+    }
+}
+
 /// Manually attach comments to nodes that the default placement gets wrong.
 pub(super) fn place_comment<'a>(
     comment: DecoratedComment<'a>,
-    trivia: &TriviaRanges,
-    source: &str,
+    context: &mut CommentPlacementContext,
 ) -> CommentPlacement<'a> {
-    handle_parenthesized_comment(comment, source)
-        .or_else(|comment| handle_end_of_line_comment_around_body(comment, source))
-        .or_else(|comment| handle_own_line_comment_around_body(comment, source))
-        .or_else(|comment| handle_enclosed_comment(comment, trivia, source))
+    context.advance(&comment);
+    handle_parenthesized_comment(comment, context)
+        .or_else(|comment| handle_end_of_line_comment_around_body(comment, context.source))
+        .or_else(|comment| handle_own_line_comment_around_body(comment, context))
+        .or_else(|comment| handle_enclosed_comment(comment, context))
 }
 
 /// Handle parenthesized comments. A parenthesized comment is a comment that appears within a
@@ -71,8 +184,9 @@ pub(super) fn place_comment<'a>(
 /// comment is a leading comment of the following node.
 fn handle_parenthesized_comment<'a>(
     comment: DecoratedComment<'a>,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
+    let source = context.source;
     // As a special-case, ignore comments within f-strings, like:
     // ```python
     // (
@@ -133,9 +247,8 @@ fn handle_parenthesized_comment<'a>(
     // ]
     // ```
     let range = TextRange::new(preceding.end(), comment.start());
-    let tokenizer = SimpleTokenizer::new(source, range);
-    if tokenizer
-        .skip_trivia()
+    if context
+        .tokens_in(range)
         .take_while(|token| {
             !matches!(
                 token.kind,
@@ -164,9 +277,8 @@ fn handle_parenthesized_comment<'a>(
     // ]
     // ```
     let range = TextRange::new(comment.end(), following.start());
-    let tokenizer = SimpleTokenizer::new(source, range);
-    if tokenizer
-        .skip_trivia()
+    if context
+        .tokens_in(range)
         .take_while(|token| {
             !matches!(
                 token.kind,
@@ -191,9 +303,10 @@ fn handle_parenthesized_comment<'a>(
 /// Handle a comment that is enclosed by a node.
 fn handle_enclosed_comment<'a>(
     comment: DecoratedComment<'a>,
-    trivia: &TriviaRanges,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
+    let source = context.source;
+    let trivia = context.trivia;
     match comment.enclosing_node() {
         AnyNodeRef::Parameters(parameters) => {
             handle_parameters_separator_comment(comment, parameters, source).or_else(|comment| {
@@ -267,7 +380,7 @@ fn handle_enclosed_comment<'a>(
         AnyNodeRef::ModModule(module) => {
             handle_trailing_module_comment(module, comment).or_else(|comment| {
                 handle_module_level_own_line_comment_before_class_or_function_comment(
-                    comment, source,
+                    comment, context,
                 )
             })
         }
@@ -445,8 +558,9 @@ fn handle_end_of_line_comment_around_body<'a>(
 /// ```
 fn handle_own_line_comment_around_body<'a>(
     comment: DecoratedComment<'a>,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
+    let source = context.source;
     if comment.line_position().is_end_of_line() {
         return CommentPlacement::Default(comment);
     }
@@ -467,11 +581,11 @@ fn handle_own_line_comment_around_body<'a>(
     //     # default placement comment
     //     def inline_after_else(): ...
     // ```
-    let maybe_token =
-        SimpleTokenizer::new(source, TextRange::new(preceding.end(), comment.start()))
-            .skip_trivia()
-            .next();
-    if maybe_token.is_some() {
+    if context
+        .tokens_in(TextRange::new(preceding.end(), comment.start()))
+        .next()
+        .is_some()
+    {
         return CommentPlacement::Default(comment);
     }
 
@@ -482,7 +596,7 @@ fn handle_own_line_comment_around_body<'a>(
             // recursively last statement in the preceding body with the matching indentation.
             handle_own_line_comment_after_branch(comment, preceding, source)
         })
-        .or_else(|comment| handle_own_line_comment_between_statements(comment, source))
+        .or_else(|comment| handle_own_line_comment_between_statements(comment, context))
 }
 
 /// Handles own-line comments between statements. If an own-line comment is between two statements,
@@ -507,7 +621,7 @@ fn handle_own_line_comment_around_body<'a>(
 /// ```
 fn handle_own_line_comment_between_statements<'a>(
     comment: DecoratedComment<'a>,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
     let Some(preceding) = comment.preceding_node() else {
         return CommentPlacement::Default(comment);
@@ -547,7 +661,7 @@ fn handle_own_line_comment_between_statements<'a>(
     //
     // y = 2
     // ```
-    if max_empty_lines(&source[TextRange::new(comment.end(), following.start())]) == 0 {
+    if !context.has_empty_line_after(&comment) {
         CommentPlacement::leading(following, comment)
     } else {
         CommentPlacement::trailing(preceding, comment)
@@ -1068,7 +1182,7 @@ fn handle_trailing_module_comment<'a>(
 /// a trailing comment of the previous statement.
 fn handle_module_level_own_line_comment_before_class_or_function_comment<'a>(
     comment: DecoratedComment<'a>,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
     debug_assert!(comment.enclosing_node().is_module());
     // Only applies for own line comments on the module level...
@@ -1091,7 +1205,7 @@ fn handle_module_level_own_line_comment_before_class_or_function_comment<'a>(
     }
 
     // Make the comment a leading comment if there's no empty line between the comment and the function / class header
-    if max_empty_lines(&source[TextRange::new(comment.end(), following.start())]) == 0 {
+    if !context.has_empty_line_after(&comment) {
         CommentPlacement::leading(following, comment)
     } else {
         // Otherwise attach the comment as trailing comment to the previous statement

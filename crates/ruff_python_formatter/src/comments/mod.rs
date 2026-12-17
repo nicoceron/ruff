@@ -735,6 +735,22 @@ test(10, 20)
     }
 
     #[test]
+    fn comments_between_statements_with_empty_line() {
+        let source = r"
+a()
+# first
+# still trailing
+
+# leading
+b()
+";
+        let test_case = CommentsTestCase::from_code(source);
+        let comments = test_case.to_comments();
+
+        assert_debug_snapshot!(comments.debug(test_case.source_code));
+    }
+
+    #[test]
     fn trailing_comment_after_single_statement_body() {
         let source = r#"
 if x == y: pass
