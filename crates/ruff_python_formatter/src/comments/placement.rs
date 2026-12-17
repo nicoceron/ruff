@@ -308,15 +308,16 @@ fn handle_enclosed_comment<'a>(
     let source = context.source;
     let trivia = context.trivia;
     match comment.enclosing_node() {
-        AnyNodeRef::Parameters(parameters) => {
-            handle_parameters_separator_comment(comment, parameters, source).or_else(|comment| {
-                if are_parameters_parenthesized(parameters, source) {
+        AnyNodeRef::Parameters(parameters) => handle_parameters_separator_comment(comment, context)
+            .or_else(|comment| {
+                if comment.preceding_node().is_none()
+                    && are_parameters_parenthesized(parameters, source)
+                {
                     handle_bracketed_end_of_line_comment(comment, source)
                 } else {
                     CommentPlacement::Default(comment)
                 }
-            })
-        }
+            }),
         AnyNodeRef::Parameter(parameter) => handle_parameter_comment(comment, parameter, source),
         AnyNodeRef::Arguments(_) | AnyNodeRef::TypeParams(_) | AnyNodeRef::PatternArguments(_) => {
             handle_bracketed_end_of_line_comment(comment, source)
@@ -917,10 +918,9 @@ fn handle_own_line_comment_after_branch<'a>(
 /// See [`assign_argument_separator_comment_placement`]
 fn handle_parameters_separator_comment<'a>(
     comment: DecoratedComment<'a>,
-    parameters: &Parameters,
-    source: &str,
+    context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
-    let (slash, star) = find_parameter_separators(source, parameters);
+    let (slash, star) = find_parameter_separators(context.tokens_in(context.range), context.range);
     let placement = assign_argument_separator_comment_placement(
         slash.as_ref(),
         star.as_ref(),

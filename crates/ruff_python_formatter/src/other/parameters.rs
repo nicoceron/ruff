@@ -59,8 +59,7 @@ impl FormatNodeRule<Parameters> for FormatParameters {
             kwarg,
         } = item;
 
-        let (slash, star) = find_parameter_separators(f.context().source(), item);
-
+        let source = f.context().source();
         let comments = f.context().comments().clone();
         let dangling = comments.dangling(item);
 
@@ -76,19 +75,17 @@ impl FormatNodeRule<Parameters> for FormatParameters {
         let parenthesis_comments_end = usize::from(dangling.first().is_some_and(|comment| {
             if comment.line_position().is_end_of_line() {
                 // Ensure that there are no tokens between the open bracket and the comment.
-                let mut lexer = SimpleTokenizer::new(
-                    f.context().source(),
-                    TextRange::new(item.start(), comment.start()),
-                )
-                .skip_trivia()
-                .skip_while(|t| {
-                    matches!(
-                        t.kind(),
-                        SimpleTokenKind::LParen
-                            | SimpleTokenKind::LBrace
-                            | SimpleTokenKind::LBracket
-                    )
-                });
+                let mut lexer =
+                    SimpleTokenizer::new(source, TextRange::new(item.start(), comment.start()))
+                        .skip_trivia()
+                        .skip_while(|t| {
+                            matches!(
+                                t.kind(),
+                                SimpleTokenKind::LParen
+                                    | SimpleTokenKind::LBrace
+                                    | SimpleTokenKind::LBracket
+                            )
+                        });
                 if lexer.next().is_none() {
                     return true;
                 }
@@ -120,36 +117,45 @@ impl FormatNodeRule<Parameters> for FormatParameters {
                 last_node = Some(parameter_with_default.into());
             }
 
-            // Second dangling comment: trailing the slash, e.g.:
+            // Split comments on `/` from those on a bare `*`. Both can occur
+            // between the same two parameters.
             // ```python
             // def f(
             //     x,
-            //     /,  # comment
+            //     /,  # trailing slash comment
+            //     # leading star comment
+            //     *,
             //     y,
-            //     z,
             // ): ...
-            let slash_comments_end = if posonlyargs.is_empty() {
-                0
-            } else {
-                let slash_comments_end = parameters_dangling.partition_point(|comment| {
-                    let assignment = assign_argument_separator_comment_placement(
-                        slash.as_ref(),
-                        star.as_ref(),
-                        comment.range(),
-                        comment.line_position(),
-                    )
-                    .expect("Unexpected dangling comment type in function parameters");
-                    matches!(
-                        assignment,
-                        ArgumentSeparatorCommentLocation::SlashLeading
-                            | ArgumentSeparatorCommentLocation::SlashTrailing
-                    )
-                });
+            // ```
+            let slash_comments_end = if let Some(last) = posonlyargs.last() {
+                let end = if !parameters_dangling.is_empty()
+                    && vararg.is_none()
+                    && let Some(first_keyword) = kwonlyargs.first()
+                {
+                    let next = args.first().unwrap_or(first_keyword);
+                    let range = TextRange::new(last.end(), next.start());
+                    let tokens = SimpleTokenizer::new(source, range).skip_trivia();
+                    let (slash, _) = find_parameter_separators(tokens, range);
+                    parameters_dangling.partition_point(|comment| {
+                        assign_argument_separator_comment_placement(
+                            slash.as_ref(),
+                            None,
+                            comment.range(),
+                            comment.line_position(),
+                        )
+                        .is_some()
+                    })
+                } else {
+                    parameters_dangling.len()
+                };
                 joiner.entry(&CommentsAroundText {
                     text: "/",
-                    comments: &parameters_dangling[..slash_comments_end],
+                    comments: &parameters_dangling[..end],
                 });
-                slash_comments_end
+                end
+            } else {
+                0
             };
 
             for parameter_with_default in args {
@@ -223,14 +229,14 @@ impl FormatNodeRule<Parameters> for FormatParameters {
             if self.parentheses == ParametersParentheses::Never {
                 // For lambdas (no parentheses), preserve the trailing comma. It doesn't
                 // behave like a magic trailing comma, it's just preserved
-                if has_trailing_comma(item, last_node, f.context().source()) {
+                if has_trailing_comma(item, last_node, source) {
                     write!(f, [token(",")])?;
                 }
             } else {
                 write!(f, [if_group_breaks(&token(","))])?;
 
                 if f.options().magic_trailing_comma().is_respect()
-                    && has_trailing_comma(item, last_node, f.context().source())
+                    && has_trailing_comma(item, last_node, source)
                 {
                     // Make the magic trailing comma expand the group
                     write!(f, [hard_line_break()])?;
@@ -338,122 +344,34 @@ pub(crate) struct ParameterSeparator {
     following_start: TextSize,
 }
 
-/// Finds slash and star in `f(a, /, b, *, c)` or `lambda a, /, b, *, c: 1`.
+/// Finds the bare `/` and `*` between two adjacent parameters or at the edge of the list.
 ///
-/// Returns the location of the slash and star separators, if any.
+/// The range must exclude the parameters themselves, including the stars in
+/// `*args` and `**kwargs`.
 pub(crate) fn find_parameter_separators(
-    contents: &str,
-    parameters: &Parameters,
+    tokens: impl Iterator<Item = SimpleToken>,
+    range: TextRange,
 ) -> (Option<ParameterSeparator>, Option<ParameterSeparator>) {
-    // We only compute preceding_end and token location here since following_start depends on the
-    // star location, but the star location depends on slash's position
-    let slash = if let Some(preceding_end) = parameters.posonlyargs.last().map(Ranged::end) {
-        // ```text
-        // def f(a1=1, a2=2, /, a3, a4): pass
-        //                 ^^^^^^^^^^^ the range (defaults)
-        // def f(a1, a2, /, a3, a4): pass
-        //             ^^^^^^^^^^^^ the range (no default)
-        // ```
-        let range = TextRange::new(preceding_end, parameters.end());
-        let mut tokens = SimpleTokenizer::new(contents, range).skip_trivia();
-
-        let comma = tokens
-            .next()
-            .expect("The function definition can't end here");
-        debug_assert!(comma.kind() == SimpleTokenKind::Comma, "{comma:?}");
-        let slash = tokens
-            .next()
-            .expect("The function definition can't end here");
-        debug_assert!(slash.kind() == SimpleTokenKind::Slash, "{slash:?}");
-
-        Some((preceding_end, slash.range))
-    } else {
-        None
-    };
-
-    // If we have a vararg we have a node that the comments attach to
-    let star = if parameters.vararg.is_some() {
-        // When the vararg is present the comments attach there and we don't need to do manual
-        // formatting
-        None
-    } else if let Some(first_keyword_argument) = parameters.kwonlyargs.first() {
-        // Check in that order:
-        // * `f(a, /, b, *, c)` and `f(a=1, /, b=2, *, c)`
-        // * `f(a, /, *, b)`
-        // * `f(*, b)` (else branch)
-        let after_parameters = parameters
-            .args
-            .last()
-            .map(|arg| arg.range.end())
-            .or(slash.map(|(_, slash)| slash.end()));
-        if let Some(preceding_end) = after_parameters {
-            let range = TextRange::new(preceding_end, parameters.end());
-            let mut tokens = SimpleTokenizer::new(contents, range).skip_trivia();
-
-            let comma = tokens
-                .next()
-                .expect("The function definition can't end here");
-            debug_assert!(comma.kind() == SimpleTokenKind::Comma, "{comma:?}");
-            let star = tokens
-                .next()
-                .expect("The function definition can't end here");
-            debug_assert!(star.kind() == SimpleTokenKind::Star, "{star:?}");
-
-            Some(ParameterSeparator {
-                preceding_end,
-                separator: star.range,
-                following_start: first_keyword_argument.start(),
-            })
-        } else {
-            let mut tokens = SimpleTokenizer::new(contents, parameters.range).skip_trivia();
-
-            let lparen_or_star = tokens
-                .next()
-                .expect("The function definition can't end here");
-
-            // In a function definition, the first token should always be a `(`; in a lambda
-            // definition, it _can't_ be a `(`.
-            let star = if lparen_or_star.kind == SimpleTokenKind::LParen {
-                tokens
-                    .next()
-                    .expect("The function definition can't end here")
-            } else {
-                lparen_or_star
-            };
-            debug_assert!(star.kind() == SimpleTokenKind::Star, "{star:?}");
-
-            Some(ParameterSeparator {
-                preceding_end: parameters.start(),
-                separator: star.range,
-                following_start: first_keyword_argument.start(),
-            })
+    let mut slash = None;
+    let mut star = None;
+    for token in tokens {
+        match token.kind {
+            SimpleTokenKind::Slash => slash = Some(token.range),
+            SimpleTokenKind::Star => star = Some(token.range),
+            _ => {}
         }
-    } else {
-        None
-    };
-
-    // Now that we have star, compute how long slash trailing comments can go
-    // Check in that order:
-    // * `f(a, /, b)`
-    // * `f(a, /, *b)`
-    // * `f(a, /, *, b)`
-    // * `f(a, /, *, **b)`
-    // * `f(a, /)`
-    let slash_following_start = parameters
-        .args
-        .first()
-        .map(Ranged::start)
-        .or(parameters.vararg.as_ref().map(|first| first.start()))
-        .or(star.as_ref().map(|star| star.separator.start()))
-        .or(parameters.kwarg.as_deref().map(Ranged::start))
-        .unwrap_or(parameters.end());
-    let slash = slash.map(|(preceding_end, slash)| ParameterSeparator {
-        preceding_end,
-        separator: slash,
-        following_start: slash_following_start,
+    }
+    let slash_separator = slash.map(|separator| ParameterSeparator {
+        preceding_end: range.start(),
+        separator,
+        following_start: star.map_or(range.end(), TextRange::start),
     });
-
-    (slash, star)
+    let star_separator = star.map(|separator| ParameterSeparator {
+        preceding_end: slash.map_or(range.start(), TextRange::end),
+        separator,
+        following_start: range.end(),
+    });
+    (slash_separator, star_separator)
 }
 
 /// Locates positional only parameters separator `/` or the keywords only parameters
